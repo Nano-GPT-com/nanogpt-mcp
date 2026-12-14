@@ -91,6 +91,7 @@ export const listTextModels = {
         method: 'GET',
         path: '/api/v1/models',
         query: Object.keys(query).length > 0 ? query : undefined,
+        auth: 'public',
       });
 
       const data = response.json;
@@ -149,6 +150,7 @@ export const listImageModels = {
         method: 'GET',
         path: '/api/v1/image-models',
         query: Object.keys(query).length > 0 ? query : undefined,
+        auth: 'public',
       });
 
       const data = response.json;
@@ -210,6 +212,7 @@ export const listAudioModels = {
         method: 'GET',
         path: '/api/v1/audio-models',
         query: Object.keys(query).length > 0 ? query : undefined,
+        auth: 'public',
       });
 
       const data = response.json;
@@ -269,6 +272,7 @@ export const listVideoModels = {
         method: 'GET',
         path: '/api/v1/video-models',
         query: Object.keys(query).length > 0 ? query : undefined,
+        auth: 'public',
       });
 
       const data = response.json;
@@ -337,6 +341,7 @@ export const list3dModels = {
         method: 'GET',
         path: '/api/v1/3d-models',
         query: Object.keys(query).length > 0 ? query : undefined,
+        auth: 'public',
       });
 
       const data = response.json;

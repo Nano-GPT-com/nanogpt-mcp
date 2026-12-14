@@ -17,6 +17,7 @@ interface ResourceEntry {
   data: string; // text for raw, base64 for binary resources
   bytes: number;
   createdAt: number;
+  untrustedWrapped?: boolean;
 }
 
 // In-memory LRU cache
@@ -194,6 +195,28 @@ export interface ResourceReadResult {
   mimeType: string;
   text?: string;
   blob?: string;
+}
+
+/**
+ * Wrap a cached raw resource entry with untrusted external-content framing (idempotent).
+ */
+export function markRawResourceUntrusted(
+  uri: string,
+  transform: (rawText: string) => { text: string; mimeType: string }
+): boolean {
+  const parsed = parseUri(uri);
+  if (!parsed || parsed.type !== 'raw') return false;
+
+  const entry = cache.get(parsed.id);
+  if (!entry || entry.type !== 'raw') return false;
+  if (entry.untrustedWrapped) return true;
+
+  const wrapped = transform(entry.data);
+  entry.data = wrapped.text;
+  entry.mimeType = wrapped.mimeType;
+  entry.bytes = Buffer.byteLength(wrapped.text, 'utf-8');
+  entry.untrustedWrapped = true;
+  return true;
 }
 
 /**

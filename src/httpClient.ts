@@ -1,13 +1,15 @@
 /**
  * HTTP client for NanoGPT API requests
  *
- * Handles authentication, timeouts, and error normalization.
- * Never logs or exposes API keys.
+ * Handles authentication, timeouts, fail-closed readonly guards, and error normalization.
+ * Never logs or exposes API keys or management tokens.
  */
 
 import { getConfig } from './config.js';
 import { registerRequest, unregisterRequest } from './activeRequests.js';
 import { fetch as undiciFetch } from 'undici';
+
+export const USER_AGENT = '@nanogpt/mcp/1.8.0';
 
 // Safe headers to expose in raw responses
 const SAFE_RESPONSE_HEADERS = [
@@ -18,10 +20,13 @@ const SAFE_RESPONSE_HEADERS = [
   'content-length',
 ];
 
+export type RequestAuthKind = 'api_key' | 'management_token' | 'public' | 'none';
+
 export interface HttpError {
   status: number;
   message: string;
   code?: string;
+  authKind?: RequestAuthKind;
 }
 
 export interface HttpResponse<T = unknown> {
@@ -43,12 +48,55 @@ export interface RequestOptions {
   body?: unknown;
   query?: Record<string, string>;
   timeoutMs?: number;
-  /** Extra request headers; they cannot replace the authentication headers. */
+  /** Extra request headers; they cannot replace or smuggle authentication headers. */
   headers?: Record<string, string>;
+  /** Credential/authorization boundary for this request. Defaults to 'api_key'. */
+  auth?: RequestAuthKind;
 }
 
 export interface RawRequestOptions extends RequestOptions {
   accept?: string;
+}
+
+function resolveRequestUrl(baseUrl: string, path: string, query?: Record<string, string>): URL {
+  if (!path.startsWith('/') || path.startsWith('//')) {
+    throw {
+      status: 400,
+      code: 'invalid_request_path',
+      message: `Invalid request path: ${path}`,
+    } as HttpError;
+  }
+
+  const base = new URL(baseUrl);
+  const url = new URL(path, base);
+  if (url.origin !== base.origin) {
+    throw {
+      status: 400,
+      code: 'cross_origin_request_blocked',
+      message: 'Refusing cross-origin API request path',
+    } as HttpError;
+  }
+
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      url.searchParams.set(key, value);
+    }
+  }
+
+  return url;
+}
+
+function sanitizeExtraHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
+  if (!extraHeaders) return {};
+  const safe: Record<string, string> = {};
+  for (const [key, value] of Object.entries(extraHeaders)) {
+    const lower = key.toLowerCase();
+    if (lower === 'authorization' || lower === 'x-api-key') {
+      continue;
+    }
+    safe[key] = value;
+  }
+  return safe;
 }
 
 /**
@@ -107,33 +155,61 @@ export async function requestJson<T = unknown>({
   query,
   timeoutMs,
   headers: extraHeaders,
+  auth = 'api_key',
 }: RequestOptions): Promise<HttpResponse<T>> {
   const config = getConfig();
   const timeout = timeoutMs ?? config.timeoutMs;
   const fetchImpl: typeof fetch = (globalThis.fetch ?? undiciFetch) as typeof fetch;
 
-  // Build URL
-  const url = new URL(path, config.baseUrl);
-  if (query) {
-    for (const [key, value] of Object.entries(query)) {
-      url.searchParams.set(key, value);
+  // Fail closed on credential boundaries before constructing or sending any request
+  if (auth === 'api_key') {
+    if (config.mode === 'readonly' || !config.apiKey) {
+      throw {
+        status: 403,
+        code: 'readonly_mode_blocked',
+        message: 'Spend-capable API key requests are disabled in readonly mode.',
+        authKind: auth,
+      } as HttpError;
+    }
+  } else if (auth === 'management_token') {
+    if (method !== 'GET' || !path.startsWith('/api/management/v1/')) {
+      throw {
+        status: 403,
+        code: 'management_readonly_blocked',
+        message: 'Only read-only GET requests under /api/management/v1/ are allowed with a management token.',
+        authKind: auth,
+      } as HttpError;
+    }
+    if (!config.managementToken) {
+      throw {
+        status: 401,
+        code: 'missing_management_token',
+        message: 'NANOGPT_MANAGEMENT_TOKEN is required for management requests.',
+        authKind: auth,
+      } as HttpError;
     }
   }
 
-  // Build headers
+  const targetBaseUrl = auth === 'management_token' ? config.managementBaseUrl : config.baseUrl;
+  const url = resolveRequestUrl(targetBaseUrl, path, query);
+
+  // Build headers (extraHeaders cannot override auth headers)
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': `@nanogpt/mcp/1.7.0`,
-    ...extraHeaders,
+    'User-Agent': USER_AGENT,
+    ...sanitizeExtraHeaders(extraHeaders),
   };
 
-  // Add auth headers based on mode
-  const authMode = config.authMode;
-  if (authMode === 'bearer' || authMode === 'both') {
-    headers['Authorization'] = `Bearer ${config.apiKey}`;
-  }
-  if (authMode === 'x-api-key' || authMode === 'both') {
-    headers['x-api-key'] = config.apiKey;
+  if (auth === 'management_token') {
+    headers['Authorization'] = `Bearer ${config.managementToken}`;
+  } else if (auth === 'api_key' || (auth === 'public' && config.mode !== 'readonly' && config.apiKey)) {
+    const authMode = config.authMode;
+    if (authMode === 'bearer' || authMode === 'both') {
+      headers['Authorization'] = `Bearer ${config.apiKey}`;
+    }
+    if (authMode === 'x-api-key' || authMode === 'both') {
+      headers['x-api-key'] = config.apiKey!;
+    }
   }
 
   // Setup abort controller for timeout and graceful shutdown
@@ -179,6 +255,7 @@ export async function requestJson<T = unknown>({
       const error: HttpError = {
         status: response.status,
         message: errorMessage,
+        authKind: auth,
       };
 
       // Extract error code if present
@@ -208,6 +285,7 @@ export async function requestJson<T = unknown>({
       throw {
         status: 408,
         message: 'Request timed out',
+        authKind: auth,
       } as HttpError;
     }
 
@@ -221,12 +299,14 @@ export async function requestJson<T = unknown>({
       throw {
         status: 0,
         message: `Network error: ${err.message}`,
+        authKind: auth,
       } as HttpError;
     }
 
     throw {
       status: 0,
       message: 'Unknown error occurred',
+      authKind: auth,
     } as HttpError;
   } finally {
     // Always unregister the controller when request completes
@@ -246,19 +326,23 @@ export async function requestRaw({
   accept,
 }: RawRequestOptions): Promise<RawHttpResponse> {
   const config = getConfig();
+  if (config.mode === 'readonly' || !config.apiKey) {
+    throw {
+      status: 403,
+      code: 'readonly_mode_blocked',
+      message: 'Spend-capable API key requests are disabled in readonly mode.',
+      authKind: 'api_key',
+    } as HttpError;
+  }
+
   const timeout = timeoutMs ?? config.timeoutMs;
   const fetchImpl: typeof fetch = (globalThis.fetch ?? undiciFetch) as typeof fetch;
 
-  const url = new URL(path, config.baseUrl);
-  if (query) {
-    for (const [key, value] of Object.entries(query)) {
-      url.searchParams.set(key, value);
-    }
-  }
+  const url = resolveRequestUrl(config.baseUrl, path, query);
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': `@nanogpt/mcp/1.7.0`,
+    'User-Agent': USER_AGENT,
   };
   if (accept) headers.Accept = accept;
 
@@ -303,6 +387,7 @@ export async function requestRaw({
       throw {
         status: response.status,
         message: extractErrorMessage(parsed),
+        authKind: 'api_key',
       } as HttpError;
     }
 
@@ -318,6 +403,7 @@ export async function requestRaw({
       throw {
         status: 408,
         message: 'Request timed out',
+        authKind: 'api_key',
       } as HttpError;
     }
     throw err;
@@ -344,9 +430,12 @@ export function isHttpError(err: unknown): err is HttpError {
  * Format error for user display (never includes secrets)
  */
 export function formatErrorMessage(err: HttpError): string {
-  const { status, message, code } = err;
+  const { status, message, code, authKind } = err;
 
   if (status === 401) {
+    if (authKind === 'management_token') {
+      return 'Authentication failed. Check your NANOGPT_MANAGEMENT_TOKEN.';
+    }
     return 'Authentication failed. Check your NANOGPT_API_KEY.';
   }
   if (status === 402) {
@@ -355,6 +444,12 @@ export function formatErrorMessage(err: HttpError): string {
   if (status === 403) {
     if (code === 'paid_features_disabled') {
       return 'Paid features are disabled. Enable paid models in your NanoGPT settings.';
+    }
+    if (code === 'readonly_mode_blocked') {
+      return 'Blocked in readonly mode: spend-capable API key requests are disabled.';
+    }
+    if (authKind === 'management_token') {
+      return `Access denied: ${message}. Check that your NANOGPT_MANAGEMENT_TOKEN has the required read-only scope.`;
     }
     return `Access denied: ${message}`;
   }

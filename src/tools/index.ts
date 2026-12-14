@@ -39,3 +39,9 @@ export {
 } from './generationExtras.js';
 export { sendFeedback, getFeedback } from './feedback.js';
 export { listTextModels, listImageModels, listAudioModels, listVideoModels, list3dModels } from './listModels.js';
+export {
+  managementSubscriptionUsage,
+  managementListApiKeys,
+  managementGetApiKey,
+  managementListModelPresets,
+} from './management.js';

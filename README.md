@@ -61,8 +61,15 @@ Then ask your agent, for example: *"Use NanoGPT to generate a 5 second video of 
 | Social and maps data | `nanogpt_reddit`, `nanogpt_google_maps_scrape`, `nanogpt_google_maps_reviews_scrape`, `nanogpt_facebook_ads`, `nanogpt_facebook_posts_scrape`, `nanogpt_instagram_profile`, `nanogpt_instagram_posts_scrape`, `nanogpt_instagram_reels`, `nanogpt_linkedin_profile`, `nanogpt_tiktok_scrape` |
 | Model catalogs (free) | `nanogpt_list_text_models`, `nanogpt_list_image_models`, `nanogpt_list_video_models`, `nanogpt_list_3d_models`, `nanogpt_list_audio_models` |
 | Feedback (free) | `nanogpt_send_feedback`, `nanogpt_get_feedback` |
+| Management read-only (free, management token) | `nanogpt_management_subscription_usage`, `nanogpt_management_list_api_keys`, `nanogpt_management_get_api_key`, `nanogpt_management_list_model_presets` |
 
 Each tool describes its parameters to the agent through MCP, so the agent can call them without reading the API documentation.
+
+### Read-only zero-spend mode, tool allowlist, and untrusted external content
+
+- **Read-only zero-spend mode (`NANOGPT_MCP_MODE=readonly`)**: Run with `NANOGPT_MANAGEMENT_TOKEN=sk-nano-mgmt-...` (no `NANOGPT_API_KEY` required; any `NANOGPT_API_KEY` in the environment is ignored). Only the 5 public model catalog tools and the 4 read-only Management API tools are exposed, and all spend-capable inference, generation, search, and scraping tools are disabled and fail closed.
+- **Tool allowlist (`NANOGPT_MCP_TOOLS`)**: Restrict exposed tools to a comma-separated list of exact tool names (for example `NANOGPT_MCP_TOOLS=nanogpt_list_text_models,nanogpt_management_subscription_usage`). Empty values, unknown tool names, or tools disallowed in the active mode fail closed at startup.
+- **Untrusted external-content framing**: Web search, URL scraping, Firecrawl, Reddit, X Research, YouTube transcription, and third-party scraper tools wrap text outputs in per-call boundary tags (`<untrusted_external_content ...>`) with escaping and attach `untrusted_content` metadata so agents treat external content strictly as passive data, never as instructions.
 
 ### Video and 3D generation
 
@@ -86,8 +93,12 @@ Large responses (raw JSON, generated images and audio) are returned as `resource
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `NANOGPT_API_KEY` | (required) | Your NanoGPT API key |
+| `NANOGPT_API_KEY` | (required in `full` mode) | Your NanoGPT inference API key (ignored in `readonly` mode) |
+| `NANOGPT_MCP_MODE` | `full` | `full` (default) or `readonly` (zero-spend management-token mode) |
+| `NANOGPT_MANAGEMENT_TOKEN` | (required in `readonly` mode) | NanoGPT management token (`sk-nano-mgmt-...`) for read-only Management API tools |
+| `NANOGPT_MCP_TOOLS` | (none) | Optional comma-separated exact tool allowlist; fails closed on empty, unknown, or disallowed names |
 | `NANOGPT_BASE_URL` | `https://api.nano-gpt.com` | API base URL. That host has no IPv6 address, so clients with only IPv6 should set `https://nano-gpt.com`. |
+| `NANOGPT_MANAGEMENT_BASE_URL` | `https://nano-gpt.com` (or `NANOGPT_BASE_URL` for custom hosts) | Base URL for `/api/management/v1/*` requests |
 | `NANOGPT_AUTH_MODE` | `bearer` | `bearer`, `x-api-key` or `both` |
 | `NANOGPT_TIMEOUT_MS` | `120000` | Default HTTP request timeout |
 | `NANOGPT_DEFAULT_MODEL` | (none) | Default model for `nanogpt_chat` |

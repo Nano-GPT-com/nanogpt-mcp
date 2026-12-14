@@ -13,17 +13,31 @@
  * - YouTube transcription
  * - Model listing
  * - Feedback to the NanoGPT team
+ * - Read-only zero-spend Management API inspection (readonly mode or management token)
  *
  * Uses stdio transport for communication with MCP clients.
- *
- * Pinned MCP SDK version: @modelcontextprotocol/sdk@^1.25.2
  */
 
+import { z } from 'zod';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { loadConfig, log } from './config.js';
+import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
+import { loadConfig, log, type Config } from './config.js';
 import { read, clearCache } from './resources.js';
 import { abortAllRequests, getActiveRequestCount } from './activeRequests.js';
+import {
+  fetchAgentCapabilitiesManifest,
+  isToolEligibleInReadOnlyMode,
+  reconcileSecurityPolicy,
+  resolveEnabledTools,
+  type ToolResolutionResult,
+} from './securityPolicy.js';
+import {
+  applyUntrustedFramingToToolResult,
+  untrustedContentMetadataSchema,
+  UNTRUSTED_TOOL_DESCRIPTION_SUFFIX,
+  type ToolResultLike,
+} from './untrustedContent.js';
 import {
   balance,
   chat,
@@ -61,97 +75,172 @@ import {
   list3dModels,
   sendFeedback,
   getFeedback,
+  managementSubscriptionUsage,
+  managementListApiKeys,
+  managementGetApiKey,
+  managementListModelPresets,
 } from './tools/index.js';
+
+const ALL_TOOLS = [
+  balance,
+  chat,
+  imageGenerate,
+  vision,
+  webSearch,
+  scrapeUrls,
+  firecrawl,
+  googleMaps,
+  googleMapsReviews,
+  reddit,
+  facebookAds,
+  facebookPosts,
+  instagramProfile,
+  instagramPosts,
+  instagramReels,
+  linkedinProfile,
+  tiktok,
+  hunter,
+  xResearch,
+  aiDetection,
+  aiQr,
+  audioTranscribe,
+  embeddings,
+  imageEdit,
+  musicGenerate,
+  textToSpeech,
+  videoGenerate,
+  model3dGenerate,
+  youtubeTranscribe,
+  listTextModels,
+  listImageModels,
+  listAudioModels,
+  listVideoModels,
+  list3dModels,
+  sendFeedback,
+  getFeedback,
+  managementSubscriptionUsage,
+  managementListApiKeys,
+  managementGetApiKey,
+  managementListModelPresets,
+] as const;
 
 /**
  * Main entry point
  */
 async function main() {
-  // Load and validate configuration
+  // Load and validate configuration (fails closed on missing credentials or invalid allowlists)
   const config = loadConfig();
-  log('info', 'NanoGPT MCP server starting', { baseUrl: config.baseUrl });
+  log('info', 'NanoGPT MCP server starting', {
+    mode: config.mode,
+    baseUrl: config.baseUrl,
+    managementBaseUrl: config.managementBaseUrl,
+    hasAllowlist: Boolean(config.toolAllowlist),
+    hasManagementToken: Boolean(config.managementToken),
+  });
+
+  // Setup graceful shutdown before network activity
+  setupShutdown();
+
+  // Fetch public /api/v1/agent-capabilities manifest with zero credentials and tighten-only policy
+  const manifest = await fetchAgentCapabilitiesManifest(
+    config.baseUrl,
+    Math.min(config.timeoutMs, 3000)
+  );
+  const policyByTool = reconcileSecurityPolicy(manifest);
+  const resolution = resolveEnabledTools(
+    ALL_TOOLS.map((tool) => tool.name),
+    config,
+    policyByTool
+  );
 
   // Create MCP server
   const server = new McpServer({
     name: 'nanogpt-mcp',
-    version: '1.7.0',
+    version: '1.8.0',
   });
 
-  // Register tools
-  registerTools(server);
+  // Register permitted tools with runtime policy and untrusted-content guards
+  registerTools(server, config, resolution);
 
   // Register resource handlers
   registerResources(server);
-
-  // Setup graceful shutdown
-  setupShutdown();
 
   // Connect via stdio transport
   const transport = new StdioServerTransport();
   await server.connect(transport);
 
-  log('info', 'NanoGPT MCP server connected and ready');
+  log('info', 'NanoGPT MCP server connected and ready', {
+    mode: config.mode,
+    registeredTools: resolution.enabledTools.length,
+    untrustedFramedTools: resolution.untrustedToolSet.size,
+    capabilitiesSynced: Boolean(manifest),
+  });
 }
 
 /**
- * Register all tools with the MCP server
+ * Register permitted tools with the MCP server
  */
-function registerTools(server: McpServer) {
-  const tools = [
-    balance,
-    chat,
-    imageGenerate,
-    vision,
-    webSearch,
-    scrapeUrls,
-    firecrawl,
-    googleMaps,
-    googleMapsReviews,
-    reddit,
-    facebookAds,
-    facebookPosts,
-    instagramProfile,
-    instagramPosts,
-    instagramReels,
-    linkedinProfile,
-    tiktok,
-    hunter,
-    xResearch,
-    aiDetection,
-    aiQr,
-    audioTranscribe,
-    embeddings,
-    imageEdit,
-    musicGenerate,
-    textToSpeech,
-    videoGenerate,
-    model3dGenerate,
-    youtubeTranscribe,
-    listTextModels,
-    listImageModels,
-    listAudioModels,
-    listVideoModels,
-    list3dModels,
-    sendFeedback,
-    getFeedback,
-  ];
+function registerTools(server: McpServer, config: Config, resolution: ToolResolutionResult) {
+  let registeredCount = 0;
 
-  for (const tool of tools) {
-    const outputSchema = 'outputSchema' in tool ? tool.outputSchema : undefined;
+  for (const tool of ALL_TOOLS) {
+    if (!resolution.enabledToolSet.has(tool.name)) {
+      continue;
+    }
+
+    const isUntrusted = resolution.untrustedToolSet.has(tool.name);
+    const rawOutputSchema = 'outputSchema' in tool ? tool.outputSchema : undefined;
+    const outputSchema =
+      isUntrusted && rawOutputSchema instanceof z.ZodObject
+        ? rawOutputSchema.extend({
+            untrusted_content: untrustedContentMetadataSchema.optional(),
+          })
+        : rawOutputSchema;
+
+    const description = isUntrusted
+      ? `${tool.description}${UNTRUSTED_TOOL_DESCRIPTION_SUFFIX}`
+      : tool.description;
+
+    const wrappedHandler = async (args: unknown) => {
+      if (!resolution.enabledToolSet.has(tool.name)) {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `Tool "${tool.name}" is disabled by server security policy.`
+        );
+      }
+
+      if (config.mode === 'readonly' && !isToolEligibleInReadOnlyMode(resolution.policyByTool[tool.name])) {
+        throw new McpError(
+          ErrorCode.InvalidRequest,
+          `Tool "${tool.name}" is disabled in readonly mode.`
+        );
+      }
+
+      const result = await tool.handler(args);
+      if (isUntrusted && result && typeof result === 'object') {
+        return applyUntrustedFramingToToolResult(tool.name, result as ToolResultLike);
+      }
+      return result;
+    };
+
     server.registerTool(
       tool.name,
       {
-        description: tool.description,
+        description,
         // MCP SDK v1.23+ accepts Zod schemas and converts to JSON Schema internally
         inputSchema: tool.inputSchema,
         ...(outputSchema ? { outputSchema } : {}),
         annotations: tool.annotations,
       },
-      tool.handler as Parameters<typeof server.registerTool>[2]
+      wrappedHandler as Parameters<typeof server.registerTool>[2]
     );
+    registeredCount += 1;
   }
 
-  log('info', `Registered ${tools.length} tools`);
+  log('info', `Registered ${registeredCount} tools`, {
+    mode: config.mode,
+    untrustedFramedTools: resolution.untrustedToolSet.size,
+  });
 }
 
 /**
@@ -169,7 +258,7 @@ function registerResources(server: McpServer) {
       description: 'Raw JSON response from NanoGPT API',
       mimeType: 'application/json',
     },
-async (uri: URL, _variables: Variables) => {
+    async (uri: URL, _variables: Variables) => {
       const uriString = uri.toString();
       const result = read(uriString);
 
@@ -206,7 +295,7 @@ async (uri: URL, _variables: Variables) => {
       description: 'Image generated by NanoGPT',
       mimeType: 'image/*',
     },
-async (uri: URL, _variables: Variables) => {
+    async (uri: URL, _variables: Variables) => {
       const uriString = uri.toString();
       const result = read(uriString);
 
