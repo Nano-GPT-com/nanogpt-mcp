@@ -99,7 +99,7 @@ test('readonly mode requires NANOGPT_MANAGEMENT_TOKEN and ignores NANOGPT_API_KE
 test('rejects credential confusion and invalid NANOGPT_MCP_MODE values', () => {
   expectConfigError(
     { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'not-a-mgmt-token' },
-    /expected a NanoGPT management token starting with sk-nano-mgmt-/
+    /expected a non-empty NanoGPT management token starting with sk-nano-mgmt-/
   );
   expectConfigError(
     { NANOGPT_MCP_MODE: 'full', NANOGPT_API_KEY: 'sk-nano-mgmt-wrong-slot' },
@@ -114,8 +114,36 @@ test('rejects credential confusion and invalid NANOGPT_MCP_MODE values', () => {
     /Invalid NANOGPT_MCP_MODE/
   );
   expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-' },
+    /expected a non-empty NanoGPT management token starting with sk-nano-mgmt-/
+  );
+  expectConfigError(
     { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-bad\ntoken' },
-    /must not contain whitespace or control characters/
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-trailing\n' },
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: ' sk-nano-mgmt-leading' },
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-c1\u0085ctrl' },
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-c1\u009fctrl' },
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'readonly', NANOGPT_MANAGEMENT_TOKEN: 'sk-nano-mgmt-nonascii-\u00e9' },
+    /printable ASCII characters with no whitespace or control characters/
+  );
+  expectConfigError(
+    { NANOGPT_MCP_MODE: 'full', NANOGPT_API_KEY: 'test-key\t' },
+    /printable ASCII characters with no whitespace or control characters/
   );
 });
 

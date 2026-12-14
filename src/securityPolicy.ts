@@ -400,13 +400,54 @@ export function reconcileSecurityPolicy(
       }
 
       if (cap.auth === 'api_key' || cap.auth === 'api_key_or_session') {
-        target.auth = 'api_key';
         target.readOnly = false;
+        // Preserve monotonicity: never convert management_token into api_key,
+        // which could otherwise enable a disabled management tool in full mode.
+        if (target.auth === 'public') {
+          target.auth = 'api_key';
+        }
+      } else if (cap.auth === 'management_token' && target.auth === 'public') {
+        target.auth = 'management_token';
       }
     }
   }
 
   return reconciled;
+}
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController
+): Promise<string | null> {
+  if (!response.body) {
+    const text = await response.text();
+    return Buffer.byteLength(text, 'utf8') <= maxBytes ? text : null;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        controller.abort();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  return Buffer.concat(chunks, totalBytes).toString('utf8');
 }
 
 /**
@@ -443,12 +484,14 @@ export async function fetchAgentCapabilitiesManifest(
 
     if (response.status !== 200) {
       clearTimeout(timeoutId);
+      await response.body?.cancel().catch(() => {});
       return null;
     }
 
     const contentType = response.headers.get('content-type') || '';
     if (!contentType.toLowerCase().includes('application/json')) {
       clearTimeout(timeoutId);
+      await response.body?.cancel().catch(() => {});
       return null;
     }
 
@@ -457,14 +500,15 @@ export async function fetchAgentCapabilitiesManifest(
       const declaredBytes = Number(contentLengthHeader);
       if (Number.isFinite(declaredBytes) && declaredBytes > MAX_MANIFEST_BYTES) {
         clearTimeout(timeoutId);
+        await response.body?.cancel().catch(() => {});
         return null;
       }
     }
 
-    const text = await response.text();
+    const text = await readBoundedResponseText(response, MAX_MANIFEST_BYTES, controller);
     clearTimeout(timeoutId);
 
-    if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+    if (text === null) {
       return null;
     }
 

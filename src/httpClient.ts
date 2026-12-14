@@ -58,8 +58,10 @@ export interface RawRequestOptions extends RequestOptions {
   accept?: string;
 }
 
+const UNSAFE_PATH_SEGMENT_RE = /(?:^|\/)\.\.?(?:\/|$)|%2e|%2f|%5c|\\|\?|#/i;
+
 function resolveRequestUrl(baseUrl: string, path: string, query?: Record<string, string>): URL {
-  if (!path.startsWith('/') || path.startsWith('//')) {
+  if (!path.startsWith('/') || path.startsWith('//') || UNSAFE_PATH_SEGMENT_RE.test(path)) {
     throw {
       status: 400,
       code: 'invalid_request_path',
@@ -69,11 +71,11 @@ function resolveRequestUrl(baseUrl: string, path: string, query?: Record<string,
 
   const base = new URL(baseUrl);
   const url = new URL(path, base);
-  if (url.origin !== base.origin) {
+  if (url.origin !== base.origin || url.pathname !== path) {
     throw {
       status: 400,
       code: 'cross_origin_request_blocked',
-      message: 'Refusing cross-origin API request path',
+      message: 'Refusing non-canonical or cross-origin API request path',
     } as HttpError;
   }
 
@@ -161,7 +163,10 @@ export async function requestJson<T = unknown>({
   const timeout = timeoutMs ?? config.timeoutMs;
   const fetchImpl: typeof fetch = (globalThis.fetch ?? undiciFetch) as typeof fetch;
 
-  // Fail closed on credential boundaries before constructing or sending any request
+  const targetBaseUrl = auth === 'management_token' ? config.managementBaseUrl : config.baseUrl;
+  const url = resolveRequestUrl(targetBaseUrl, path, query);
+
+  // Fail closed on credential boundaries using the normalized URL before attaching credentials
   if (auth === 'api_key') {
     if (config.mode === 'readonly' || !config.apiKey) {
       throw {
@@ -172,7 +177,7 @@ export async function requestJson<T = unknown>({
       } as HttpError;
     }
   } else if (auth === 'management_token') {
-    if (method !== 'GET' || !path.startsWith('/api/management/v1/')) {
+    if (method !== 'GET' || !url.pathname.startsWith('/api/management/v1/')) {
       throw {
         status: 403,
         code: 'management_readonly_blocked',
@@ -190,13 +195,10 @@ export async function requestJson<T = unknown>({
     }
   }
 
-  const targetBaseUrl = auth === 'management_token' ? config.managementBaseUrl : config.baseUrl;
-  const url = resolveRequestUrl(targetBaseUrl, path, query);
-
   // Build headers (extraHeaders cannot override auth headers)
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': USER_AGENT,
+    ...(auth === 'management_token' || auth === 'none' ? {} : { 'User-Agent': USER_AGENT }),
     ...sanitizeExtraHeaders(extraHeaders),
   };
 
@@ -224,8 +226,20 @@ export async function requestJson<T = unknown>({
       method,
       headers,
       body: body ? JSON.stringify(body) : undefined,
+      redirect: auth === 'management_token' ? 'manual' : 'follow',
       signal: controller.signal,
     });
+
+    if (auth === 'management_token' && response.status >= 300 && response.status < 400) {
+      clearTimeout(timeoutId);
+      await response.body?.cancel().catch(() => {});
+      throw {
+        status: response.status,
+        code: 'management_redirect_blocked',
+        message: 'Redirects are not allowed for management API requests.',
+        authKind: auth,
+      } as HttpError;
+    }
 
     // Extract safe headers
     const safeHeaders = extractSafeHeaders(response.headers);

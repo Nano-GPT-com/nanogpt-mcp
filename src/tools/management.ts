@@ -56,7 +56,7 @@ function summarizeApiKey(item: Record<string, unknown>): string {
   if (typeof item.allowed_providers_mode === 'string' && item.allowed_providers_mode !== 'all') {
     parts.push(`providers=${item.allowed_providers_mode}`);
   }
-  if (typeof item.pii_redaction_default === 'string') {
+  if (typeof item.pii_redaction_default === 'boolean') {
     parts.push(`pii=${item.pii_redaction_default}`);
   }
   if (typeof item.expires_at === 'string') {

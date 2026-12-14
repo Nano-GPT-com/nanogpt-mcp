@@ -18,7 +18,7 @@ export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 export const MANAGEMENT_TOKEN_PREFIX = 'sk-nano-mgmt-';
 const DEFAULT_BASE_URL = 'https://api.nano-gpt.com';
 const DEFAULT_MANAGEMENT_BASE_URL = 'https://nano-gpt.com';
-const UNSAFE_CREDENTIAL_CHAR_RE = /[\s\x00-\x1f\x7f]/;
+const PRINTABLE_ASCII_NO_WHITESPACE_RE = /^[\x21-\x7e]+$/;
 
 export interface Config {
   baseUrl: string;
@@ -89,8 +89,10 @@ function parseToolAllowlist(rawValue: string | undefined): string[] | undefined 
 }
 
 function validateCredentialString(value: string, envVarName: string): string {
-  if (UNSAFE_CREDENTIAL_CHAR_RE.test(value)) {
-    throw new Error(`Invalid ${envVarName}: credential must not contain whitespace or control characters`);
+  if (!PRINTABLE_ASCII_NO_WHITESPACE_RE.test(value)) {
+    throw new Error(
+      `Invalid ${envVarName}: credential must contain only printable ASCII characters with no whitespace or control characters`
+    );
   }
   return value;
 }
@@ -112,14 +114,17 @@ export function loadConfig(): Config {
       ? DEFAULT_MANAGEMENT_BASE_URL
       : baseUrl;
 
-  // Validate management token if present
-  const rawManagementToken = process.env.NANOGPT_MANAGEMENT_TOKEN?.trim();
+  // Validate raw (untrimmed) management token if provided
+  const rawManagementToken = process.env.NANOGPT_MANAGEMENT_TOKEN;
   let managementToken: string | undefined;
-  if (rawManagementToken) {
+  if (rawManagementToken !== undefined && rawManagementToken !== '') {
     validateCredentialString(rawManagementToken, 'NANOGPT_MANAGEMENT_TOKEN');
-    if (!rawManagementToken.startsWith(MANAGEMENT_TOKEN_PREFIX)) {
+    if (
+      !rawManagementToken.startsWith(MANAGEMENT_TOKEN_PREFIX) ||
+      rawManagementToken.length <= MANAGEMENT_TOKEN_PREFIX.length
+    ) {
       throw new Error(
-        `Invalid NANOGPT_MANAGEMENT_TOKEN: expected a NanoGPT management token starting with ${MANAGEMENT_TOKEN_PREFIX}`
+        `Invalid NANOGPT_MANAGEMENT_TOKEN: expected a non-empty NanoGPT management token starting with ${MANAGEMENT_TOKEN_PREFIX}`
       );
     }
     managementToken = rawManagementToken;
@@ -133,8 +138,8 @@ export function loadConfig(): Config {
     // Never load or retain NANOGPT_API_KEY in readonly mode.
     apiKey = undefined;
   } else {
-    const rawApiKey = process.env.NANOGPT_API_KEY?.trim();
-    if (!rawApiKey) {
+    const rawApiKey = process.env.NANOGPT_API_KEY;
+    if (rawApiKey === undefined || rawApiKey === '') {
       throw new Error('Missing required environment variables: NANOGPT_API_KEY');
     }
     validateCredentialString(rawApiKey, 'NANOGPT_API_KEY');

@@ -32,16 +32,17 @@ export const untrustedContentMetadataSchema = z.object({
   warning: z.string(),
 });
 
-// Strips NUL bytes and Unicode bidirectional control characters (Trojan Source)
-// that can visually spoof or hide closing boundary tags.
-const UNSAFE_CONTROL_CHARS_RE = /[\u0000\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+// Strips NUL bytes, zero-width/invisible format characters, soft hyphen, and
+// Unicode bidirectional control characters (Trojan Source) that can spoof or hide boundaries.
+const UNSAFE_CONTROL_CHARS_RE =
+  /[\u0000\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060\u2066-\u2069\uFEFF]/g;
 
 // Escapes any opening or closing <untrusted_external_content ...> tag variants,
-// including case variations and spaces around the slash.
-const BOUNDARY_TAG_RE = /<(\s*\/?\s*untrusted_external_content)/gi;
+// including case variations, fullwidth < or /, and spaces around the slash.
+const BOUNDARY_TAG_RE = /[<\uFF1C](\s*[/\uFF0F]?\s*untrusted_external_content)/gi;
 
-// Escapes spoofed notice headers inside untrusted text.
-const SPOOFED_NOTICE_RE = /\[UNTRUSTED EXTERNAL DATA NOTICE\]/gi;
+// Escapes spoofed notice headers inside untrusted text (including flexible whitespace).
+const SPOOFED_NOTICE_RE = /\[\s*UNTRUSTED\s+EXTERNAL\s+DATA\s+NOTICE\s*\]/gi;
 
 const SAFE_TOOL_NAME_RE = /^[a-z0-9_]+$/;
 const VALID_BOUNDARY_RE = /^[a-f0-9]{16,64}$/i;

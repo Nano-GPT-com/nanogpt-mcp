@@ -216,11 +216,40 @@ function registerTools(server: McpServer, config: Config, resolution: ToolResolu
         );
       }
 
-      const result = await tool.handler(args);
-      if (isUntrusted && result && typeof result === 'object') {
-        return applyUntrustedFramingToToolResult(tool.name, result as ToolResultLike);
+      if (isUntrusted) {
+        try {
+          const result = await tool.handler(args);
+          if (result && typeof result === 'object') {
+            const framed = applyUntrustedFramingToToolResult(tool.name, result as ToolResultLike);
+            if (
+              outputSchema instanceof z.ZodObject &&
+              !framed.isError &&
+              framed.structuredContent !== undefined
+            ) {
+              const validation = outputSchema.safeParse(framed.structuredContent);
+              if (!validation.success) {
+                const issues = validation.error.issues
+                  .map((issue) => `${issue.path.join('.') || 'root'}: ${issue.message}`)
+                  .join('; ');
+                return applyUntrustedFramingToToolResult(tool.name, {
+                  content: [{ type: 'text', text: `Structured output validation failed: ${issues}` }],
+                  isError: true,
+                });
+              }
+            }
+            return framed;
+          }
+          return result;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return applyUntrustedFramingToToolResult(tool.name, {
+            content: [{ type: 'text', text: message }],
+            isError: true,
+          });
+        }
       }
-      return result;
+
+      return await tool.handler(args);
     };
 
     server.registerTool(
