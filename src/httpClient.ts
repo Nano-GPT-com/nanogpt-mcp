@@ -9,8 +9,6 @@ import { getConfig } from './config.js';
 import { registerRequest, unregisterRequest } from './activeRequests.js';
 import { fetch as undiciFetch } from 'undici';
 
-export const USER_AGENT = '@nanogpt/mcp/1.8.0';
-
 // Safe headers to expose in raw responses
 const SAFE_RESPONSE_HEADERS = [
   'x-request-id',
@@ -198,7 +196,6 @@ export async function requestJson<T = unknown>({
   // Build headers (extraHeaders cannot override auth headers)
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    ...(auth === 'management_token' || auth === 'none' ? {} : { 'User-Agent': USER_AGENT }),
     ...sanitizeExtraHeaders(extraHeaders),
   };
 
@@ -356,7 +353,6 @@ export async function requestRaw({
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'User-Agent': USER_AGENT,
   };
   if (accept) headers.Accept = accept;
 
