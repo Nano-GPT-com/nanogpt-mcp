@@ -612,11 +612,11 @@ describe('NanoGPT MCP Server', () => {
     assert.ok(client.initialized, 'Client should be marked as initialized');
   });
 
-  test('should list all 36 tools', async () => {
+  test('should list all 37 tools', async () => {
     const response = await client.listTools();
     assert.ok(response.result, 'Response should have result');
     assert.ok(Array.isArray(response.result.tools), 'Tools should be an array');
-    assert.strictEqual(response.result.tools.length, 36, 'Should have 36 tools');
+    assert.strictEqual(response.result.tools.length, 37, 'Should have 37 tools');
 
     const toolNames = response.result.tools.map((t) => t.name).sort();
     const expectedTools = [
@@ -631,6 +631,7 @@ describe('NanoGPT MCP Server', () => {
       'nanogpt_firecrawl',
       'nanogpt_get_balance',
       'nanogpt_get_feedback',
+      'nanogpt_get_topup_link',
       'nanogpt_google_maps_reviews_scrape',
       'nanogpt_google_maps_scrape',
       'nanogpt_hunter',

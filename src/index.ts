@@ -40,6 +40,7 @@ import {
 } from './untrustedContent.js';
 import {
   balance,
+  topupLink,
   chat,
   imageGenerate,
   vision,
@@ -83,6 +84,7 @@ import {
 
 const ALL_TOOLS = [
   balance,
+  topupLink,
   chat,
   imageGenerate,
   vision,
@@ -156,7 +158,7 @@ async function main() {
   // Create MCP server
   const server = new McpServer({
     name: 'nanogpt-mcp',
-    version: '1.8.0',
+    version: '1.9.0',
   });
 
   // Register permitted tools with runtime policy and untrusted-content guards

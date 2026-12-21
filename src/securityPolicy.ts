@@ -100,6 +100,14 @@ export const BASELINE_TOOL_SECURITY_METADATA: Readonly<Record<string, ToolSecuri
     untrustedExternalContent: false,
   },
 
+  // Public zero-spend read-only link helper (1) - canonical browser top-up URL only, zero API calls
+  nanogpt_get_topup_link: {
+    auth: 'public',
+    readOnly: true,
+    spendCapable: false,
+    untrustedExternalContent: false,
+  },
+
   // Read-only zero-spend Management API tools (4)
   nanogpt_management_subscription_usage: {
     auth: 'management_token',

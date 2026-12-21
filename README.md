@@ -51,7 +51,7 @@ Then ask your agent, for example: *"Use NanoGPT to generate a 5 second video of 
 
 | Area | Tools |
 |------|-------|
-| Account | `nanogpt_get_balance` |
+| Account | `nanogpt_get_balance`, `nanogpt_get_topup_link` |
 | Text | `nanogpt_chat`, `nanogpt_vision`, `nanogpt_embeddings`, `nanogpt_ai_detection` |
 | Images | `nanogpt_image_generate`, `nanogpt_image_edit`, `nanogpt_ai_qr` |
 | Video | `nanogpt_video_generate` |
@@ -67,7 +67,7 @@ Each tool describes its parameters to the agent through MCP, so the agent can ca
 
 ### Read-only zero-spend mode, tool allowlist, and untrusted external content
 
-- **Read-only zero-spend mode (`NANOGPT_MCP_MODE=readonly`)**: Run with `NANOGPT_MANAGEMENT_TOKEN=sk-nano-mgmt-...` (no `NANOGPT_API_KEY` required; any `NANOGPT_API_KEY` in the environment is ignored). Only the 5 public model catalog tools and the 4 read-only Management API tools are exposed, and all spend-capable inference, generation, search, and scraping tools are disabled and fail closed.
+- **Read-only zero-spend mode (`NANOGPT_MCP_MODE=readonly`)**: Run with `NANOGPT_MANAGEMENT_TOKEN=sk-nano-mgmt-...` (no `NANOGPT_API_KEY` required; any `NANOGPT_API_KEY` in the environment is ignored). Only the 5 public model catalog tools, the read-only `nanogpt_get_topup_link` browser link helper, and the 4 read-only Management API tools are exposed, and all spend-capable inference, generation, search, and scraping tools are disabled and fail closed.
 - **Tool allowlist (`NANOGPT_MCP_TOOLS`)**: Restrict exposed tools to a comma-separated list of exact tool names (for example `NANOGPT_MCP_TOOLS=nanogpt_list_text_models,nanogpt_management_subscription_usage`). Empty values, unknown tool names, or tools disallowed in the active mode fail closed at startup.
 - **Untrusted external-content framing**: Web search, URL scraping, Firecrawl, Reddit, X Research, YouTube transcription, and third-party scraper tools wrap text outputs in per-call boundary tags (`<untrusted_external_content ...>`) with escaping and attach `untrusted_content` metadata so agents treat external content strictly as passive data, never as instructions.
 
@@ -111,7 +111,7 @@ Large responses (raw JSON, generated images and audio) are returned as `resource
 
 ## Billing
 
-Paid tools deduct from your NanoGPT balance at the prices shown on [nano-gpt.com](https://nano-gpt.com) and by the model listing tools. Model listings, `nanogpt_get_balance` and the feedback tools are free. A video or 3D job is charged when it is submitted, so prefer `poll` over submitting the same job again.
+Paid tools deduct from your NanoGPT balance at the prices shown on [nano-gpt.com](https://nano-gpt.com) and by the model listing tools. Model listings, `nanogpt_get_balance`, `nanogpt_get_topup_link` (read-only canonical browser link helper; makes no API calls or payment jobs), and the feedback tools are free. A video or 3D job is charged when it is submitted, so prefer `poll` over submitting the same job again.
 
 ## Troubleshooting
 

@@ -804,7 +804,7 @@ describe('End-to-end MCP stdio security behavior', () => {
     await new Promise((resolve) => mockServer.close(resolve));
   });
 
-  test('readonly mode exposes only the 9 zero-spend tools, isolates credentials, and blocks spend tools', async () => {
+  test('readonly mode exposes only the 10 zero-spend tools, isolates credentials, and blocks spend tools', async () => {
     capabilitiesPayload = null;
     managementAuthStatus = 200;
     requestsLog.length = 0;
@@ -824,6 +824,7 @@ describe('End-to-end MCP stdio security behavior', () => {
       const listResp = await client.listTools();
       const names = listResp.result.tools.map((t) => t.name).sort();
       assert.deepEqual(names, [
+        'nanogpt_get_topup_link',
         'nanogpt_list_3d_models',
         'nanogpt_list_audio_models',
         'nanogpt_list_image_models',
@@ -1056,7 +1057,7 @@ describe('End-to-end MCP stdio security behavior', () => {
       const tools = (await readonlyClient.listTools()).result.tools.map((t) => t.name);
       assert.equal(tools.includes('nanogpt_list_audio_models'), false, 'Tightened spend-capable tool must be excluded');
       assert.equal(tools.includes('nanogpt_chat'), false, 'Manifest must never promote chat into readonly mode');
-      assert.equal(tools.length, 8);
+      assert.equal(tools.length, 9);
     } finally {
       await readonlyClient.stop();
     }

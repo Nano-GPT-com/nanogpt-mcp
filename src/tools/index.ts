@@ -3,6 +3,7 @@
  */
 
 export * as balance from './balance.js';
+export * as topupLink from './topupLink.js';
 export * as chat from './chat.js';
 export * as imageGenerate from './imageGenerate.js';
 export * as vision from './vision.js';
