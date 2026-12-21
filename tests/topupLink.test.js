@@ -13,16 +13,56 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import http from 'node:http';
 
 import * as topupLink from '../dist/tools/topupLink.js';
+import { zodToJsonSchema } from '../dist/toolUtils.js';
 import { BASELINE_TOOL_SECURITY_METADATA, isToolEligibleInReadOnlyMode } from '../dist/securityPolicy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
-const MCP_SERVER_PATH = join(__dirname, '..', 'dist', 'index.js');
+const REPO_ROOT = join(__dirname, '..');
+const MCP_SERVER_PATH = join(REPO_ROOT, 'dist', 'index.js');
+const TOPUP_DIST_PATH = join(REPO_ROOT, 'dist', 'tools', 'topupLink.js');
+const TOPUP_SRC_PATH = join(REPO_ROOT, 'src', 'tools', 'topupLink.ts');
+
+/**
+ * Recursively collect all ESM import/export specifiers reachable from a local module.
+ */
+function collectTransitiveImports(entryFile) {
+  const visitedFiles = new Set();
+  const discoveredSpecifiers = [];
+  const importRe = /(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+  function visit(filePath) {
+    const absPath = resolve(filePath);
+    if (visitedFiles.has(absPath)) return;
+    visitedFiles.add(absPath);
+
+    const source = readFileSync(absPath, 'utf8');
+    for (const match of source.matchAll(importRe)) {
+      const specifier = match[1] || match[2];
+      if (!specifier) continue;
+      discoveredSpecifiers.push({ from: absPath, specifier });
+      if (specifier.startsWith('.')) {
+        let target = resolve(dirname(absPath), specifier);
+        if (!existsSync(target) && target.endsWith('.js')) {
+          const tsCandidate = target.slice(0, -3) + '.ts';
+          if (existsSync(tsCandidate)) {
+            target = tsCandidate;
+          }
+        }
+        visit(target);
+      }
+    }
+  }
+
+  visit(entryFile);
+  return { visitedFiles: Array.from(visitedFiles), discoveredSpecifiers };
+}
 
 const FORBIDDEN_QUERY_PARAMS = ['ticker', 'method', 'currency', 'token', 'key', 'api_key', 'redirect', 'host', 'baseUrl'];
 const SECRET_API_KEY = 'sk-nano-secret-api-key-must-never-leak-987654321';
@@ -147,6 +187,28 @@ class TopupStdioClient {
     return this.send('tools/list');
   }
 
+  sendRaw(id, rawJsonLine) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending.has(id)) {
+          this.pending.delete(id);
+          reject(new Error(`Raw request ${id} timed out`));
+        }
+      }, 15000);
+      this.pending.set(id, (resp) => {
+        clearTimeout(timer);
+        resolve(resp);
+      });
+      this.process.stdin.write(rawJsonLine + '\n');
+    });
+  }
+
+  callToolRaw(name, rawArgsJson) {
+    const id = ++this.requestId;
+    const rawLine = `{"jsonrpc":"2.0","id":${id},"method":"tools/call","params":{"name":${JSON.stringify(name)},"arguments":${rawArgsJson}}}`;
+    return this.sendRaw(id, rawLine);
+  }
+
   callTool(name, args = {}) {
     return this.send('tools/call', { name, arguments: args });
   }
@@ -185,6 +247,34 @@ describe('nanogpt_get_topup_link unit tests', () => {
       untrustedExternalContent: false,
     });
     assert.equal(isToolEligibleInReadOnlyMode(policy), true);
+
+    // Schema descriptions clearly state up to 2 decimal places and inputSchema avoids ZodEffects
+    assert.match(topupLink.description, /up to 2 decimal places/i);
+    assert.match(topupLink.inputSchema.shape.amount.description || '', /up to 2 decimal places/i);
+    assert.deepEqual(topupLink.inputJsonSchema, zodToJsonSchema(topupLink.inputSchema));
+    assert.deepEqual(topupLink.outputJsonSchema, zodToJsonSchema(topupLink.outputSchema));
+  });
+
+  test('module graph is strictly isolated from httpClient and config (including transitively)', () => {
+    const forbiddenPattern = /(?:^|\/)(?:httpClient|config|toolUtils|resources)(?:\.[jt]s)?$|^undici$|^node:https?$/;
+
+    for (const entryPath of [TOPUP_DIST_PATH, TOPUP_SRC_PATH]) {
+      const { visitedFiles, discoveredSpecifiers } = collectTransitiveImports(entryPath);
+      assert.equal(visitedFiles.length, 1, `${entryPath} must have zero local relative module dependencies`);
+
+      for (const { from, specifier } of discoveredSpecifiers) {
+        assert.equal(
+          forbiddenPattern.test(specifier),
+          false,
+          `Forbidden dependency "${specifier}" imported from ${from}`
+        );
+        assert.equal(
+          specifier.startsWith('.'),
+          false,
+          `Unexpected relative import "${specifier}" in isolated topupLink module ${from}`
+        );
+      }
+    }
   });
 
   test('default (no amount) returns canonical https://nano-gpt.com/balance and browser-account reminder', async () => {
@@ -210,12 +300,14 @@ describe('nanogpt_get_topup_link unit tests', () => {
     }
   });
 
-  test('valid amounts (1, 25, 100.5, 100.25, 5000) return canonical /pay?amount=... with zero B-3878 params', async () => {
+  test('valid amounts (1, 1.01, 25, 100.5, 100.25, 4999.99, 5000) return canonical /pay?amount=... with zero B-3878 params', async () => {
     const validCases = [
       { amount: 1, expectedUrl: 'https://nano-gpt.com/pay?amount=1' },
+      { amount: 1.01, expectedUrl: 'https://nano-gpt.com/pay?amount=1.01' },
       { amount: 25, expectedUrl: 'https://nano-gpt.com/pay?amount=25' },
       { amount: 100.5, expectedUrl: 'https://nano-gpt.com/pay?amount=100.5' },
       { amount: 100.25, expectedUrl: 'https://nano-gpt.com/pay?amount=100.25' },
+      { amount: 4999.99, expectedUrl: 'https://nano-gpt.com/pay?amount=4999.99' },
       { amount: 5000, expectedUrl: 'https://nano-gpt.com/pay?amount=5000' },
     ];
 
@@ -246,7 +338,7 @@ describe('nanogpt_get_topup_link unit tests', () => {
     }
   });
 
-  test('boundary, non-finite, negative, non-numeric, and injection amount values fail closed cleanly', async () => {
+  test('boundary, sub-cent (>2 decimals), non-finite, negative, non-numeric, and injection amount values fail closed cleanly', async () => {
     const invalidAmounts = [
       0,
       -0,
@@ -254,6 +346,11 @@ describe('nanogpt_get_topup_link unit tests', () => {
       0.99,
       -1,
       -10,
+      10.999,
+      1.0000000001,
+      1.23456,
+      1e-7,
+      4999.999,
       5000.01,
       5001,
       1e9,
@@ -292,9 +389,15 @@ describe('nanogpt_get_topup_link unit tests', () => {
         `handler should fail closed on amount=${String(badAmount)}`
       );
     }
+
+    // Explicitly verify sub-cent rejection explains the 2-decimal-place USD cents rule
+    assert.throws(
+      () => topupLink.buildTopupLink(10.999),
+      /up to 2 decimal places/i
+    );
   });
 
-  test('disallowed extra parameters (ticker, method, currency, baseUrl, host, redirect) fail closed', async () => {
+  test('disallowed extra parameters and own __proto__/constructor/prototype keys fail closed directly', async () => {
     const disallowedPayloads = [
       { amount: 25, ticker: 'XNO' },
       { amount: 25, method: 'stripe' },
@@ -303,15 +406,22 @@ describe('nanogpt_get_topup_link unit tests', () => {
       { host: 'evil.example' },
       { redirect: 'https://evil.example' },
       { amount: 25, extra: 'unexpected' },
+      JSON.parse('{"__proto__":{"polluted":true}}'),
+      JSON.parse('{"amount":25,"__proto__":{"polluted":true}}'),
+      JSON.parse('{"constructor":{"prototype":{"polluted":true}}}'),
+      JSON.parse('{"prototype":{"polluted":true}}'),
+      Object.defineProperty({}, Symbol('extra'), { value: 1, enumerable: true }),
     ];
 
     for (const payload of disallowedPayloads) {
       await assert.rejects(
         () => topupLink.handler(payload),
         /Validation error/i,
-        `handler must reject unexpected params: ${JSON.stringify(payload)}`
+        `handler must reject unexpected/forbidden params`
       );
     }
+
+    assert.equal(({}).polluted, undefined, 'Direct handler must never pollute Object.prototype');
   });
 });
 
@@ -390,10 +500,15 @@ describe('nanogpt_get_topup_link end-to-end MCP stdio isolation tests', () => {
         assert.match(serialized, /verify.*signed into the right NanoGPT account in your browser/i);
       }
 
-      // Invalid / injection inputs over MCP JSON-RPC fail closed cleanly
+      // Invalid / sub-cent / injection inputs over MCP JSON-RPC fail closed cleanly
       const invalidRpcArgs = [
         { amount: 0 },
         { amount: -10 },
+        { amount: 10.999 },
+        { amount: 1.0000000001 },
+        { amount: 1.23456 },
+        { amount: 1e-7 },
+        { amount: 4999.999 },
         { amount: 5000.01 },
         { amount: '25&ticker=XNO' },
         { amount: 25, ticker: 'XNO' },
@@ -405,6 +520,51 @@ describe('nanogpt_get_topup_link end-to-end MCP stdio isolation tests', () => {
         assert.ok(
           errResp.error || errResp.result?.isError,
           `MCP server must reject invalid args ${JSON.stringify(badArgs)}`
+        );
+      }
+
+      // Explicitly verify MCP stdio behavior for raw JSON __proto__, constructor, prototype,
+      // and JSON numeric parsing normalization vs sub-cent rejection:
+      // 1) Raw JSON `__proto__`: MCP SDK CallToolRequestSchema (ZodRecord) strips `__proto__`
+      //    before tool dispatch, yielding safe canonical `/balance` with zero prototype pollution.
+      const rawProtoResp = await client.callToolRaw(
+        'nanogpt_get_topup_link',
+        '{"__proto__":{"polluted":true}}'
+      );
+      assert.equal(rawProtoResp.error, undefined);
+      assert.equal(rawProtoResp.result.isError, undefined);
+      assert.equal(rawProtoResp.result.structuredContent.url, 'https://nano-gpt.com/balance');
+      assert.equal(rawProtoResp.result.structuredContent.route, 'balance');
+      assert.equal(JSON.stringify(rawProtoResp).includes('polluted'), false);
+      assert.equal(({}).polluted, undefined);
+
+      // 2) Raw JSON `constructor` and `prototype` keys fail closed over MCP stdio
+      for (const rawForbiddenArgs of [
+        '{"constructor":{"prototype":{"polluted":true}}}',
+        '{"prototype":{"polluted":true}}',
+      ]) {
+        const forbiddenResp = await client.callToolRaw('nanogpt_get_topup_link', rawForbiddenArgs);
+        assert.ok(
+          forbiddenResp.error || forbiddenResp.result?.isError,
+          `MCP stdio must reject raw forbidden key payload ${rawForbiddenArgs}`
+        );
+      }
+
+      // 3) JSON numeric literals (10.00, 1e2) normalize during JSON.parse before handler dispatch,
+      //    while sub-cent raw JSON decimals (10.999, 1.23456) fail closed over MCP stdio.
+      const normalizedTenResp = await client.callToolRaw('nanogpt_get_topup_link', '{"amount":10.00}');
+      assert.equal(normalizedTenResp.error, undefined);
+      assert.equal(normalizedTenResp.result.structuredContent.url, 'https://nano-gpt.com/pay?amount=10');
+
+      const normalizedSciResp = await client.callToolRaw('nanogpt_get_topup_link', '{"amount":1e2}');
+      assert.equal(normalizedSciResp.error, undefined);
+      assert.equal(normalizedSciResp.result.structuredContent.url, 'https://nano-gpt.com/pay?amount=100');
+
+      for (const rawSubCentArgs of ['{"amount":10.999}', '{"amount":1.23456}']) {
+        const subCentResp = await client.callToolRaw('nanogpt_get_topup_link', rawSubCentArgs);
+        assert.ok(
+          subCentResp.error || subCentResp.result?.isError,
+          `MCP stdio must reject sub-cent raw JSON payload ${rawSubCentArgs}`
         );
       }
 

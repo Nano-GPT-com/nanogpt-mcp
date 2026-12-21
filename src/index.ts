@@ -258,7 +258,10 @@ function registerTools(server: McpServer, config: Config, resolution: ToolResolu
       tool.name,
       {
         description,
-        // MCP SDK v1.23+ accepts Zod schemas and converts to JSON Schema internally
+        // MCP SDK v1.23+ accepts Zod schemas and converts to JSON Schema internally.
+        // Note: CallToolRequestSchema (ZodRecord) strips raw JSON `__proto__` keys before
+        // tool dispatch (preventing prototype pollution), and JSON.parse normalizes JSON
+        // numeric literals before tool-level validation runs.
         inputSchema: tool.inputSchema,
         ...(outputSchema ? { outputSchema } : {}),
         annotations: tool.annotations,

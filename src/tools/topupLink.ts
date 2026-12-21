@@ -7,14 +7,25 @@
  * Security invariants:
  * - Hardcoded canonical origin (https://nano-gpt.com) only; ignores all env base URLs.
  * - Zero HTTP calls, zero credentials/API keys/tokens in code, URL, or response.
+ * - Strictly isolated module graph: zero imports of httpClient, config, toolUtils, or resources.
  * - B-3878 safe: never emits ticker, method, currency, or any payment-creation query params.
- * - Fail closed on non-finite, non-positive, out-of-range, non-numeric, or unexpected inputs.
+ * - Fail closed on non-finite, non-positive, out-of-range, >2 decimal places, non-numeric,
+ *   forbidden own keys (__proto__, constructor, prototype), or unexpected inputs.
  * - Always includes a browser-account verification reminder.
+ *
+ * Transport / direct-call validation contract:
+ * - Direct handler calls fail closed on own `__proto__`, `constructor`, `prototype`, extra keys,
+ *   non-finite numbers, out-of-range values, and sub-cent amounts (>2 decimal places).
+ * - Over MCP stdio JSON-RPC, `@modelcontextprotocol/sdk`'s `CallToolRequestSchema` (`ZodRecord`)
+ *   strips raw JSON `__proto__` keys before tool dispatch (producing safe `/balance` with zero
+ *   prototype pollution or unsafe URL), rejects `constructor`, and passes `prototype` to our strict
+ *   schema (which rejects it). Standard `JSON.parse` normalizes JSON numeric literals (e.g. `10.00`
+ *   -> `10`, `1e2` -> `100`) before handler dispatch, while any sub-cent decimal (>2 decimal places,
+ *   e.g. `10.999` or `1.23456`) fails closed cleanly.
  */
 
 import { z } from 'zod';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { buildContent, handleToolError, zodToJsonSchema } from '../toolUtils.js';
 
 export const CANONICAL_TOPUP_ORIGIN = 'https://nano-gpt.com';
 export const CANONICAL_BALANCE_URL = 'https://nano-gpt.com/balance';
@@ -26,9 +37,29 @@ export const BROWSER_ACCOUNT_VERIFICATION_REMINDER =
   'Before completing any top-up, verify that you are signed into the right NanoGPT account in your browser. '
   + 'This link is read-only and contains no API keys, credentials, or pre-created payment jobs.';
 
-const CANONICAL_POSITIVE_DECIMAL_RE = /^[1-9]\d*(?:\.\d+)?$/;
+// Canonical positive USD decimal with up to 2 decimal places (cents precision) so /pay
+// NumberInput (decimalScale={2}) and Math.floor(amount * 100) can never diverge.
+const CANONICAL_POSITIVE_DECIMAL_RE = /^[1-9]\d*(?:\.\d{1,2})?$/;
 
-// Input schema (strict so unexpected query/host override params fail closed)
+const FORBIDDEN_OWN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export interface TopupTextContent {
+  type: 'text';
+  text: string;
+}
+
+export interface TopupJsonSchema {
+  type?: string | string[];
+  properties?: Record<string, TopupJsonSchema>;
+  required?: string[];
+  additionalProperties?: boolean;
+  enum?: unknown[];
+  minimum?: number;
+  maximum?: number;
+}
+
+// Input schema (strict so unexpected query/host override params fail closed;
+// intentionally avoids Zod .refine()/ZodEffects so JSON Schema converters stay compatible)
 export const inputSchema = z
   .object({
     amount: z
@@ -38,9 +69,9 @@ export const inputSchema = z
       .max(DEPOSIT_USD_MAX)
       .optional()
       .describe(
-        `Optional USD top-up amount (${DEPOSIT_USD_MIN} to ${DEPOSIT_USD_MAX}). `
-          + 'Omit to link to https://nano-gpt.com/balance; provide a finite number to link to '
-          + 'https://nano-gpt.com/pay?amount=<amount> with no payment-method or currency parameters.'
+        `Optional USD top-up amount (${DEPOSIT_USD_MIN} to ${DEPOSIT_USD_MAX}, up to 2 decimal places). `
+          + 'Omit to link to https://nano-gpt.com/balance; provide a finite number with up to 2 decimal places '
+          + 'to link to https://nano-gpt.com/pay?amount=<amount> with no payment-method or currency parameters.'
       ),
   })
   .strict();
@@ -53,16 +84,37 @@ export const outputSchema = z.object({
   verification_reminder: z.string(),
 });
 
-// JSON Schemas for MCP registration
-export const inputJsonSchema = zodToJsonSchema(inputSchema);
-export const outputJsonSchema = zodToJsonSchema(outputSchema);
+// Pure static JSON Schemas for MCP registration (no toolUtils/httpClient/config imports)
+export const inputJsonSchema: TopupJsonSchema = {
+  type: 'object',
+  properties: {
+    amount: {
+      type: 'number',
+      minimum: DEPOSIT_USD_MIN,
+      maximum: DEPOSIT_USD_MAX,
+    },
+  },
+  additionalProperties: false,
+};
+
+export const outputJsonSchema: TopupJsonSchema = {
+  type: 'object',
+  properties: {
+    url: { type: 'string' },
+    route: { type: 'string', enum: ['balance', 'pay'] },
+    amount_usd: { type: 'number' },
+    verification_reminder: { type: 'string' },
+  },
+  additionalProperties: false,
+  required: ['url', 'route', 'verification_reminder'],
+};
 
 // Tool metadata
 export const name = 'nanogpt_get_topup_link';
 export const description =
   'Get a canonical NanoGPT browser link to top up your account balance '
   + '(https://nano-gpt.com/balance by default, or https://nano-gpt.com/pay?amount=<USD> when an optional '
-  + `amount from ${DEPOSIT_USD_MIN} to ${DEPOSIT_USD_MAX} USD is provided). `
+  + `amount from ${DEPOSIT_USD_MIN} to ${DEPOSIT_USD_MAX} USD with up to 2 decimal places is provided). `
   + 'Strictly read-only and link-only: makes no API calls, creates no deposit jobs, includes no payment-method '
   + 'or currency query parameters, and embeds no credentials. Always remind the user to verify they are signed '
   + 'into the right NanoGPT account in their browser before completing any top-up.';
@@ -81,9 +133,41 @@ export interface TopupLinkResult {
   amountUsd?: number;
 }
 
+function assertNoForbiddenOwnKeys(args: unknown): void {
+  if (args === undefined || args === null || typeof args !== 'object' || Array.isArray(args)) {
+    return;
+  }
+
+  for (const key of Reflect.ownKeys(args)) {
+    if (typeof key !== 'string' || FORBIDDEN_OWN_KEYS.has(key)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Validation error: Disallowed parameter key "${String(key)}".`
+      );
+    }
+  }
+}
+
+function handleTopupToolError(err: unknown): never {
+  if (err instanceof McpError) {
+    throw err;
+  }
+
+  if (err instanceof z.ZodError) {
+    const messages = err.errors.map((e) => `${e.path.join('.')}: ${e.message}`);
+    throw new McpError(ErrorCode.InvalidParams, `Validation error: ${messages.join(', ')}`);
+  }
+
+  if (err instanceof Error) {
+    throw new McpError(ErrorCode.InternalError, err.message);
+  }
+
+  throw new McpError(ErrorCode.InternalError, 'Unknown error occurred');
+}
+
 /**
  * Validate optional USD amount and build the canonical top-up URL.
- * Fails closed on any non-finite, non-positive, non-numeric, or out-of-range amount.
+ * Fails closed on any non-finite, non-positive, non-numeric, out-of-range, or >2 decimal places amount.
  */
 export function buildTopupLink(amount?: unknown): TopupLinkResult {
   if (amount === undefined) {
@@ -96,7 +180,7 @@ export function buildTopupLink(amount?: unknown): TopupLinkResult {
   if (typeof amount !== 'number' || !Number.isFinite(amount)) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Invalid amount: expected a finite USD number between ${DEPOSIT_USD_MIN} and ${DEPOSIT_USD_MAX}.`
+      `Invalid amount: expected a finite USD number between ${DEPOSIT_USD_MIN} and ${DEPOSIT_USD_MAX} with up to 2 decimal places.`
     );
   }
 
@@ -111,7 +195,7 @@ export function buildTopupLink(amount?: unknown): TopupLinkResult {
   if (!CANONICAL_POSITIVE_DECIMAL_RE.test(amountStr)) {
     throw new McpError(
       ErrorCode.InvalidParams,
-      `Invalid amount format: expected a finite USD number between ${DEPOSIT_USD_MIN} and ${DEPOSIT_USD_MAX}.`
+      `Invalid amount format: expected a finite USD number between ${DEPOSIT_USD_MIN} and ${DEPOSIT_USD_MAX} with up to 2 decimal places.`
     );
   }
 
@@ -141,7 +225,9 @@ export function buildTopupLink(amount?: unknown): TopupLinkResult {
  */
 export async function handler(args: unknown = {}) {
   try {
-    const input = inputSchema.parse(args === undefined ? {} : args);
+    const normalizedArgs = args === undefined ? {} : args;
+    assertNoForbiddenOwnKeys(normalizedArgs);
+    const input = inputSchema.parse(normalizedArgs);
     const link = buildTopupLink(input.amount);
 
     const output: Record<string, unknown> = {
@@ -158,12 +244,13 @@ export async function handler(args: unknown = {}) {
         ? `NanoGPT top-up link ($${link.amountUsd} USD): ${link.url}`
         : `NanoGPT top-up link: ${link.url}`;
     const displayText = `${header}\n\n${BROWSER_ACCOUNT_VERIFICATION_REMINDER}`;
+    const content: TopupTextContent[] = [{ type: 'text', text: displayText }];
 
     return {
-      content: buildContent(displayText),
+      content,
       structuredContent: output,
     };
   } catch (err) {
-    return handleToolError(err);
+    return handleTopupToolError(err);
   }
 }
