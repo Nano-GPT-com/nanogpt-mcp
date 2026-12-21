@@ -163,6 +163,7 @@ function assertAllowedOwnKeys(args: unknown): void {
     if (
       !descriptor ||
       !descriptor.enumerable ||
+      !Object.prototype.hasOwnProperty.call(descriptor, 'value') ||
       typeof descriptor.get !== 'undefined' ||
       typeof descriptor.set !== 'undefined'
     ) {

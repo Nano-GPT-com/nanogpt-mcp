@@ -425,6 +425,7 @@ describe('nanogpt_get_topup_link unit tests', () => {
       Object.defineProperty({}, 'amount', { value: 25, enumerable: false }),
       Object.defineProperty({}, 'amount', { get() { return 25; }, enumerable: true }),
       Object.defineProperty({}, 'amount', { set() {}, enumerable: true }),
+      Object.defineProperty({}, 'amount', { get: undefined, set: undefined, enumerable: true }),
       Object.create({ amount: 25 }),
       Object.create({ method: 'stripe' }),
       new Date(),
