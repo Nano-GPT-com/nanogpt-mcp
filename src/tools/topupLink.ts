@@ -14,8 +14,11 @@
  * - Always includes a browser-account verification reminder.
  *
  * Transport / direct-call validation contract:
- * - Direct handler calls fail closed on own `__proto__`, `constructor`, `prototype`, extra keys,
- *   non-finite numbers, out-of-range values, and sub-cent amounts (>2 decimal places).
+ * - Direct handler calls require a plain (or null-prototype) object containing at most the
+ *   enumerable data property `amount`; they fail closed on own `__proto__`, `constructor`,
+ *   `prototype`, any extra enumerable/non-enumerable/symbol own keys, non-enumerable or accessor
+ *   `amount` properties, non-plain objects, non-finite numbers, out-of-range values, and sub-cent
+ *   amounts (>2 decimal places).
  * - Over MCP stdio JSON-RPC, `@modelcontextprotocol/sdk`'s `CallToolRequestSchema` (`ZodRecord`)
  *   strips raw JSON `__proto__` keys before tool dispatch (producing safe `/balance` with zero
  *   prototype pollution or unsafe URL), rejects `constructor`, and passes `prototype` to our strict
@@ -37,11 +40,13 @@ export const BROWSER_ACCOUNT_VERIFICATION_REMINDER =
   'Before completing any top-up, verify that you are signed into the right NanoGPT account in your browser. '
   + 'This link is read-only and contains no API keys, credentials, or pre-created payment jobs.';
 
-// Canonical positive USD decimal with up to 2 decimal places (cents precision) so /pay
-// NumberInput (decimalScale={2}) and Math.floor(amount * 100) can never diverge.
+// @nanogpt/mcp validates exact 0-2 decimal USD amounts ($1 to $5000) and emits exact
+// canonical URLs without sub-cent digits; downstream /pay / usd/route.ts IEEE-754 cent
+// conversion is handled server-side outside this read-only link builder.
 const CANONICAL_POSITIVE_DECIMAL_RE = /^[1-9]\d*(?:\.\d{1,2})?$/;
 
 const FORBIDDEN_OWN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_OWN_KEYS = new Set(['amount']);
 
 export interface TopupTextContent {
   type: 'text';
@@ -133,16 +138,37 @@ export interface TopupLinkResult {
   amountUsd?: number;
 }
 
-function assertNoForbiddenOwnKeys(args: unknown): void {
+function assertAllowedOwnKeys(args: unknown): void {
   if (args === undefined || args === null || typeof args !== 'object' || Array.isArray(args)) {
     return;
   }
 
+  const proto = Object.getPrototypeOf(args);
+  if (proto !== Object.prototype && proto !== null) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      'Validation error: Expected a plain object for nanogpt_get_topup_link parameters.'
+    );
+  }
+
   for (const key of Reflect.ownKeys(args)) {
-    if (typeof key !== 'string' || FORBIDDEN_OWN_KEYS.has(key)) {
+    if (typeof key !== 'string' || FORBIDDEN_OWN_KEYS.has(key) || !ALLOWED_OWN_KEYS.has(key)) {
       throw new McpError(
         ErrorCode.InvalidParams,
         `Validation error: Disallowed parameter key "${String(key)}".`
+      );
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(args, key);
+    if (
+      !descriptor ||
+      !descriptor.enumerable ||
+      typeof descriptor.get !== 'undefined' ||
+      typeof descriptor.set !== 'undefined'
+    ) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Validation error: Parameter key "${key}" must be an enumerable data property.`
       );
     }
   }
@@ -226,7 +252,7 @@ export function buildTopupLink(amount?: unknown): TopupLinkResult {
 export async function handler(args: unknown = {}) {
   try {
     const normalizedArgs = args === undefined ? {} : args;
-    assertNoForbiddenOwnKeys(normalizedArgs);
+    assertAllowedOwnKeys(normalizedArgs);
     const input = inputSchema.parse(normalizedArgs);
     const link = buildTopupLink(input.amount);
 

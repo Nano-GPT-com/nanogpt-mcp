@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
 import http from 'node:http';
 
+import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import * as topupLink from '../dist/tools/topupLink.js';
 import { zodToJsonSchema } from '../dist/toolUtils.js';
 import { BASELINE_TOOL_SECURITY_METADATA, isToolEligibleInReadOnlyMode } from '../dist/securityPolicy.js';
@@ -397,7 +398,7 @@ describe('nanogpt_get_topup_link unit tests', () => {
     );
   });
 
-  test('disallowed extra parameters and own __proto__/constructor/prototype keys fail closed directly', async () => {
+  test('disallowed extra parameters, non-enumerable/accessor keys, non-plain objects, and own __proto__/constructor/prototype keys fail closed directly with no URL emitted', async () => {
     const disallowedPayloads = [
       { amount: 25, ticker: 'XNO' },
       { amount: 25, method: 'stripe' },
@@ -411,15 +412,45 @@ describe('nanogpt_get_topup_link unit tests', () => {
       JSON.parse('{"constructor":{"prototype":{"polluted":true}}}'),
       JSON.parse('{"prototype":{"polluted":true}}'),
       Object.defineProperty({}, Symbol('extra'), { value: 1, enumerable: true }),
+      Object.defineProperty({}, Symbol('extra'), { value: 1, enumerable: false }),
+      Object.defineProperty({ amount: 1 }, Symbol('method'), { value: 'stripe', enumerable: false }),
+      Object.defineProperty({ amount: 1 }, 'method', { value: 'stripe' }),
+      Object.defineProperty({}, 'method', { value: 'stripe' }),
+      Object.defineProperty({ amount: 25 }, 'ticker', { value: 'XNO', enumerable: false }),
+      Object.defineProperty({}, 'currency', { value: 'USD', enumerable: false }),
+      Object.defineProperty({ amount: 10 }, 'baseUrl', { value: 'https://evil.example', enumerable: false }),
+      Object.defineProperty({ amount: 1 }, '__proto__', { value: { polluted: true }, enumerable: false }),
+      Object.defineProperty({ amount: 1 }, 'constructor', { value: {}, enumerable: false }),
+      Object.defineProperty({ amount: 1 }, 'prototype', { value: {}, enumerable: false }),
+      Object.defineProperty({}, 'amount', { value: 25, enumerable: false }),
+      Object.defineProperty({}, 'amount', { get() { return 25; }, enumerable: true }),
+      Object.defineProperty({}, 'amount', { set() {}, enumerable: true }),
+      Object.create({ amount: 25 }),
+      Object.create({ method: 'stripe' }),
+      new Date(),
     ];
 
     for (const payload of disallowedPayloads) {
       await assert.rejects(
         () => topupLink.handler(payload),
-        /Validation error/i,
-        `handler must reject unexpected/forbidden params`
+        (err) => {
+          assert.ok(err instanceof McpError, 'Direct handler rejection must be an McpError');
+          assert.equal(err.code, ErrorCode.InvalidParams);
+          assert.match(err.message, /Validation error/i);
+          assert.equal(err.message.includes('https://nano-gpt.com'), false, 'Error must not emit a URL');
+          assert.equal(err.message.includes('/pay'), false, 'Error must not emit /pay');
+          assert.equal(err.message.includes('/balance'), false, 'Error must not emit /balance');
+          return true;
+        },
+        `handler must reject unexpected/forbidden/non-enumerable params`
       );
     }
+
+    // Null-prototype plain objects with valid own enumerable data keys still succeed
+    const nullProtoEmpty = await topupLink.handler(Object.create(null));
+    assert.equal(nullProtoEmpty.structuredContent.url, 'https://nano-gpt.com/balance');
+    const nullProtoAmount = await topupLink.handler(Object.assign(Object.create(null), { amount: 25 }));
+    assert.equal(nullProtoAmount.structuredContent.url, 'https://nano-gpt.com/pay?amount=25');
 
     assert.equal(({}).polluted, undefined, 'Direct handler must never pollute Object.prototype');
   });
@@ -520,6 +551,11 @@ describe('nanogpt_get_topup_link end-to-end MCP stdio isolation tests', () => {
         assert.ok(
           errResp.error || errResp.result?.isError,
           `MCP server must reject invalid args ${JSON.stringify(badArgs)}`
+        );
+        assert.equal(
+          JSON.stringify(errResp).includes('https://nano-gpt.com'),
+          false,
+          `Error response must never emit a URL for ${JSON.stringify(badArgs)}`
         );
       }
 
